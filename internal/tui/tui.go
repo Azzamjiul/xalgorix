@@ -2,10 +2,18 @@
 package tui
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"os"
+	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -13,7 +21,9 @@ import (
 
 	"github.com/xalgord/xalgorix/v4/internal/agent"
 	"github.com/xalgord/xalgorix/v4/internal/config"
+	"github.com/xalgord/xalgorix/v4/internal/scanctx"
 	"github.com/xalgord/xalgorix/v4/internal/scopeguard"
+	"github.com/xalgord/xalgorix/v4/internal/tools/notes"
 	"github.com/xalgord/xalgorix/v4/internal/tools/reporting"
 )
 
@@ -620,8 +630,10 @@ func RunInteractive(cfg *config.Config, targets []string, instruction string) er
 	return err
 }
 
-// RunCLI runs Xalgorix in non-interactive CLI mode.
-func RunCLI(cfg *config.Config, targets []string, instruction string, codeScan string) {
+// RunCLI runs Xalgorix in non-interactive CLI mode. Scan state checkpoints to
+// a persistent per-target directory (DataDir/cli-scans/…): rerunning the same
+// command resumes an interrupted scan, and --fresh starts a new folder.
+func RunCLI(cfg *config.Config, targets []string, instruction string, codeScan string, fresh bool) {
 	fmt.Print(SplashText("0.1.0"))
 
 	// Code-first scans make the source the subject. "review" runs without a
@@ -651,14 +663,42 @@ func RunCLI(cfg *config.Config, targets []string, instruction string, codeScan s
 	}
 	fmt.Println()
 
+	// Persistent scan context: the CLI previously ran on the empty-dir
+	// fallback ("cli-default"), which silently disabled every checkpoint —
+	// findings lived only in RAM, so an interrupted run lost everything.
+	sctx := cliScanContext(cfg, targets, fresh)
+	defer func() {
+		sctx.Close()
+		scanctx.Deactivate(sctx.ID)
+	}()
+
 	events := make(chan agent.Event, 256)
 	// CLI mode has no dashboard listener; localGuard defaults keep the
 	// loopback / RFC1918 / link-local rejection active without firing
 	// the listener-port rule.
-	ag := agent.NewAgent(cfg, "XalgorixAgent", events, guard)
+	ag := agent.NewAgent(cfg, "XalgorixAgent", events, guard, sctx)
 	if codeMode != agent.CodeScanNone {
 		ag.SetCodeScanMode(codeMode)
 	}
+
+	// Graceful Ctrl+C: Stop() lets the agent loop unwind through its normal
+	// per-iteration checkpoint saves instead of dying mid-write under the
+	// default signal handler. Rerunning the same command then resumes.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	sigDone := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-sigCh:
+			fmt.Printf("\n  ⚠ %v — stopping scan; progress is checkpointed, rerun this command to resume.\n", sig)
+			ag.Stop()
+		case <-sigDone:
+		}
+	}()
+	defer func() {
+		signal.Stop(sigCh)
+		close(sigDone)
+	}()
 
 	done := make(chan struct{})
 	// The terminal "finished" event carries the run's cumulative token total.
@@ -680,8 +720,196 @@ func RunCLI(cfg *config.Config, targets []string, instruction string, codeScan s
 	close(events)
 	<-done
 
-	fmt.Print(FormatVulnSummary())
+	summary := FormatVulnSummary()
+	fmt.Print(summary)
+	// Leave a readable artifact next to the checkpoints so a finished scan is
+	// not trapped in terminal scrollback (findings.json keeps the full detail).
+	if err := os.WriteFile(filepath.Join(sctx.ScanDir, "findings-summary.txt"), []byte(summary), 0o600); err != nil {
+		fmt.Printf("  (could not write findings-summary.txt: %v)\n", err)
+	}
 	fmt.Print(FormatCostNote(cfg, totalTokens, ag.ScanCostUSD()))
+}
+
+// ─── CLI checkpoint/resume ────────────────────────────────────────────────────────
+
+// cliExecutionProbe reads just enough of an execution checkpoint to decide
+// whether the run it belongs to already reached a terminal outcome.
+type cliExecutionProbe struct {
+	Version  int    `json:"version"`
+	ScanID   string `json:"scan_id"`
+	Terminal *struct {
+		Aborted bool   `json:"aborted"`
+		Reason  string `json:"reason,omitempty"`
+	} `json:"terminal"`
+}
+
+// cliBudgetProbe surfaces the interrupted run's prior spend in resume notices.
+type cliBudgetProbe struct {
+	Iterations int       `json:"iterations"`
+	Tokens     int       `json:"tokens"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// cliDirLabel turns the primary target into a filesystem-friendly folder name.
+func cliDirLabel(targets []string) string {
+	t := ""
+	if len(targets) > 0 {
+		t = strings.TrimSpace(targets[0])
+	}
+	for _, prefix := range []string{"code://", "https://", "http://", "tcp://"} {
+		t = strings.TrimPrefix(t, prefix)
+	}
+	t = strings.TrimPrefix(t, "www.")
+	t = strings.TrimPrefix(t, "user:@")
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(t) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_', r == '.', r == '-', r == ':':
+			b.WriteRune(r)
+			lastDash = false
+		default:
+			if !lastDash && b.Len() > 0 {
+				b.WriteRune('-')
+				lastDash = true
+			}
+		}
+		if b.Len() >= 40 {
+			break
+		}
+	}
+	s := strings.Trim(b.String(), "-")
+	if s == "" {
+		s = "scan"
+	}
+	return s
+}
+
+// cliTerminalOutcome reports "finished"/"stopped (<reason>)" when dir holds an
+// execution checkpoint with a terminal outcome, "" otherwise (absent, fresh,
+// or interrupted mid-run — those resume).
+func cliTerminalOutcome(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, "execution.json"))
+	if err != nil {
+		return ""
+	}
+	var probe cliExecutionProbe
+	if json.Unmarshal(data, &probe) != nil || probe.Version != 1 || probe.Terminal == nil {
+		return ""
+	}
+	if probe.Terminal.Aborted {
+		return "stopped (" + probe.Terminal.Reason + ")"
+	}
+	return "finished"
+}
+
+// cliResumeDetail summarizes the checkpoint being resumed, "" when unknown.
+func cliResumeDetail(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, "execution-budget.json"))
+	if err != nil {
+		return ""
+	}
+	var bp cliBudgetProbe
+	if json.Unmarshal(data, &bp) != nil || bp.Iterations <= 0 {
+		return ""
+	}
+	detail := fmt.Sprintf(" (iteration %d", bp.Iterations)
+	if bp.Tokens > 0 {
+		detail += fmt.Sprintf(", %s tokens already billed", cliCommas(bp.Tokens))
+	}
+	if !bp.UpdatedAt.IsZero() {
+		detail += ", last checkpoint " + bp.UpdatedAt.Local().Format("15:04:05")
+	}
+	return detail + ")"
+}
+
+// cliCommas groups digits so token counts stay readable at 44-million scale.
+func cliCommas(n int) string {
+	s := strconv.Itoa(n)
+	start := len(s) % 3
+	if start == 0 {
+		start = 3
+	}
+	out := s[:start]
+	for start < len(s) {
+		out += "," + s[start:start+3]
+		start += 3
+	}
+	return out
+}
+
+// newCliScanDir creates a timestamped sibling folder under root for a fresh run.
+func newCliScanDir(root, slug string) (string, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", err
+	}
+	dir := filepath.Join(root, fmt.Sprintf("%s-%s", slug, time.Now().Format("20060102-150405")))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// activateCliScanContext wires dir's durable stores and registers the context,
+// mirroring the web session wiring: notes, ledger, token attribution, tool
+// archive, terminal/browser work dirs — and Activate() so tools resolve it via
+// scanctx.Default() exactly as they would a web session.
+func activateCliScanContext(dir, slug string) *scanctx.ScanContext {
+	// Stable ID across folders: RestoreExecutionCheckpoint validates the saved
+	// ScanID, so a copied/moved folder still resumes under the same identity.
+	id := "cli-" + slug
+	sctx := scanctx.New(id, dir)
+	sctx.Tokens.LoadPersisted()
+	notes.SetPersistPathForContext(id, dir)
+	if _, err := notes.LoadFromDiskForContext(id); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Printf("  (notes restore failed: %v — continuing with in-memory notes)\n", err)
+	}
+	sctx.Ledger.SetPersistPath(dir)
+	sctx.Ledger.LoadFromDisk()
+	sctx.Terminal.SetWorkDir(dir)
+	sctx.Browser.SetSessionPath(dir)
+	scanctx.Activate(sctx)
+	fmt.Printf("  Scan dir: %s\n", dir)
+	return sctx
+}
+
+// cliScanContext builds the CLI's persistent scan context under
+// DataDir/cli-scans/<target-slug>-<hash>. An interrupted scan in that folder
+// resumes automatically; a finished one gets a timestamped fresh folder (the
+// old findings stay put). fresh forces a new folder.
+func cliScanContext(cfg *config.Config, targets []string, fresh bool) *scanctx.ScanContext {
+	sum := sha256.Sum256([]byte(strings.Join(targets, "\n")))
+	slug := cliDirLabel(targets) + "-" + hex.EncodeToString(sum[:4])
+	root := filepath.Join(cfg.DataDir, "cli-scans")
+	resumeDir := filepath.Join(root, slug)
+
+	if !fresh {
+		switch outcome := cliTerminalOutcome(resumeDir); {
+		case outcome == "":
+			sctx := activateCliScanContext(resumeDir, slug)
+			if _, err := os.Stat(filepath.Join(resumeDir, "execution.json")); err == nil {
+				fmt.Printf("  ↩ Resuming interrupted scan%s\n", cliResumeDetail(resumeDir))
+			}
+			return sctx
+		default:
+			// Never resume a finished scan: restoring would replay its terminal
+			// outcome instead of scanning. Start a sibling folder instead.
+			dir, err := newCliScanDir(root, slug)
+			if err != nil {
+				fmt.Printf("  (could not create fresh scan dir: %v — reusing previous folder, its final summary will replay)\n", err)
+				return activateCliScanContext(resumeDir, slug)
+			}
+			fmt.Printf("  Previous scan already %s — starting a fresh folder; prior findings stay in the old one.\n", outcome)
+			return activateCliScanContext(dir, slug)
+		}
+	}
+
+	dir, err := newCliScanDir(root, slug)
+	if err != nil {
+		fmt.Printf("  (could not create fresh scan dir: %v — reusing %s)\n", err, resumeDir)
+		return activateCliScanContext(resumeDir, slug)
+	}
+	return activateCliScanContext(dir, slug)
 }
 
 // rootFinished reports whether evt ends the CLI run. Subagents forward their own "finished"

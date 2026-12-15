@@ -322,7 +322,7 @@ func main() {
 	}
 
 	// Default to CLI mode (no TUI)
-	tui.RunCLI(cfg, args.targets, args.instruction, codeScan)
+	tui.RunCLI(cfg, args.targets, args.instruction, codeScan, args.fresh)
 }
 
 type cliArgs struct {
@@ -332,6 +332,7 @@ type cliArgs struct {
 	model       string
 	source      string // --source: git URL or local path for code-first scans
 	codeScan    string // --code-scan: "review" or "provision"
+	fresh       bool   // --fresh: start a new scan folder instead of resuming
 	bind        string
 	version     bool
 	update      bool
@@ -381,6 +382,8 @@ func parseArgs() cliArgs {
 				i++
 				args.model = osArgs[i]
 			}
+		case "--fresh":
+			args.fresh = true
 		case "--port", "-p":
 			if i+1 < len(osArgs) {
 				i++
@@ -430,6 +433,9 @@ func parseArgs() cliArgs {
 				args.codeScan = strings.TrimPrefix(osArgs[i], "--code-scan=")
 			} else if strings.HasPrefix(osArgs[i], "--model=") {
 				args.model = strings.TrimPrefix(osArgs[i], "--model=")
+			} else if strings.HasPrefix(osArgs[i], "--fresh=") {
+				v := strings.TrimPrefix(osArgs[i], "--fresh=")
+				args.fresh = v == "true" || v == "1"
 			} else if strings.HasPrefix(osArgs[i], "--port=") {
 				_, _ = fmt.Sscanf(strings.TrimPrefix(osArgs[i], "--port="), "%d", &args.port)
 			} else if strings.HasPrefix(osArgs[i], "--bind=") {
@@ -474,6 +480,8 @@ func printUsage() {
 	fmt.Println("      --code-scan <mode>    Code-first scan: 'review' (SAST, no target)")
 	fmt.Println("                            or 'provision' (build+run source, then DAST)")
 	fmt.Println("  -m, --model <name>        LLM model (overrides XALGORIX_LLM)")
+	fmt.Println("      --fresh               Start a new scan instead of resuming the previous one")
+	fmt.Println("                            (interrupted CLI scans resume automatically)")
 	fmt.Println("  -v, --version             Show version")
 	fmt.Println("  -up, --update             Update to latest version")
 	fmt.Println("  --start                  Start as background service")
