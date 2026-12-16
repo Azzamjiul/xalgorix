@@ -193,7 +193,7 @@ func (m *Model) startAgent() tea.Cmd {
 	// TUI runs without the dashboard listener, so the localGuard's
 	// listener-port rule is dormant. Default BindAddr ("127.0.0.1") and
 	// Port (0) keep loopback / RFC1918 / link-local rejection active.
-	m.ag = agent.NewAgent(m.cfg, "XalgorixAgent", m.events, scopeguard.Config{BindAddr: "127.0.0.1", Port: 0})
+	m.ag = agent.NewAgent(m.cfg, "XalgorixAgent", m.events, scopeguard.Config{BindAddr: "127.0.0.1", Port: 0, AllowLocalTargets: m.cfg.AllowLocalTargets})
 	m.agentRunning = true
 
 	m.chatLog = append(m.chatLog,
@@ -639,7 +639,7 @@ func RunCLI(cfg *config.Config, targets []string, instruction string, codeScan s
 	// Code-first scans make the source the subject. "review" runs without a
 	// live target; "provision" builds & runs the source on a loopback port the
 	// scope guard allowlists for this run, then DASTs it.
-	guard := scopeguard.Config{BindAddr: "127.0.0.1", Port: 0}
+	guard := scopeguard.Config{BindAddr: "127.0.0.1", Port: 0, AllowLocalTargets: cfg.AllowLocalTargets}
 	codeMode := agent.CodeScanNone
 	switch strings.ToLower(strings.TrimSpace(codeScan)) {
 	case "review", "sast", "source":
